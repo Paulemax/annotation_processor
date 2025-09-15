@@ -6,5 +6,5 @@ import org.paul.annotation_processor.JsonPatchOp;
 public record DomainModelFooCopy(
     Integer id,
     String foo,
-    @PatchableField(operations = {JsonPatchOp.ADD, JsonPatchOp.REPLACE}) DomainModelBarCopy bar
+    @PatchableField(operations = {JsonPatchOp.ADD, JsonPatchOp.REPLACE}) String bar
 ) {}
