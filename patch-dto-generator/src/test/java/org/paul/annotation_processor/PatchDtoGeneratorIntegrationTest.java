@@ -71,9 +71,9 @@ class PatchDtoGeneratorIntegrationTest {
       for (Path p : List.of(
           base.resolve("AddPatch.java"),
           base.resolve("ReplacePatch.java"),
-          base.resolve("IntegerAddPatch.java"),
-          base.resolve("StringAddPatch.java"),
-          base.resolve("StringReplacePatch.java")
+          base.resolve("BarAddDto.java"),
+          base.resolve("BarReplaceDto.java"),
+          base.resolve("BazAddDto.java")
       )) {
         assertTrue(Files.exists(p), "Expected generated source to exist: " + p);
       }

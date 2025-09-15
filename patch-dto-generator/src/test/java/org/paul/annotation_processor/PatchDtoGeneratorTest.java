@@ -61,8 +61,10 @@ class PatchDtoGeneratorTest {
       assertTrue(ok, "Compilation with PatchDtoGenerator should succeed");
 
       // Verify that our processor generated the expected source in the x.generated package
-      Path generated = tempOut.resolve(Path.of("x", "generated", "IntegerAddPatch.java"));
-      assertTrue(Files.exists(generated), "Expected generated source to exist: " + generated);
+      Path dtoGenerated = tempOut.resolve(Path.of("x", "generated", "FAddDto.java"));
+      assertTrue(Files.exists(dtoGenerated), "Expected generated source to exist: " + dtoGenerated);
+      Path ifaceGenerated = tempOut.resolve(Path.of("x", "generated", "AddPatch.java"));
+      assertTrue(Files.exists(ifaceGenerated), "Expected sealed interface to exist: " + ifaceGenerated);
     }
   }
 }

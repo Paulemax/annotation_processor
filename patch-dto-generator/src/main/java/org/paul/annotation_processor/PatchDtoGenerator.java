@@ -1,11 +1,12 @@
 package org.paul.annotation_processor;
 
-import static org.paul.annotation_processor.JsonPatchOp.ADD;
-import static org.paul.annotation_processor.JsonPatchOp.REPLACE;
-
 import com.google.auto.service.AutoService;
 import java.io.Writer;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.Processor;
@@ -14,6 +15,7 @@ import javax.annotation.processing.SupportedAnnotationTypes;
 import javax.annotation.processing.SupportedSourceVersion;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.TypeMirror;
@@ -25,15 +27,43 @@ import javax.tools.JavaFileObject;
 @SupportedSourceVersion(SourceVersion.RELEASE_21)
 public class PatchDtoGenerator extends AbstractProcessor {
 
-  private static boolean generated = false;
-
   private final Set<String> generatedTypes = new HashSet<>();
+
+  private static final class DtoSpec {
+    final String targetPackage;
+    final String simpleClassName;
+    final String fqcn;
+    final String fieldType;
+    final String paramName;
+    final String interfaceSimpleName;
+    final Element element;
+
+    DtoSpec(String targetPackage, String simpleClassName, String fqcn, String fieldType, String paramName, String interfaceSimpleName, Element element) {
+      this.targetPackage = targetPackage;
+      this.simpleClassName = simpleClassName;
+      this.fqcn = fqcn;
+      this.fieldType = fieldType;
+      this.paramName = paramName;
+      this.interfaceSimpleName = interfaceSimpleName;
+      this.element = element;
+    }
+  }
 
   @Override
   public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
     Elements elementUtils = processingEnv.getElementUtils();
 
+    // Group DTOs per (package, operation) so we can generate sealed interfaces with permits
+    Map<String, Set<String>> groupPermits = new HashMap<>(); // key -> set of DTO simple names
+    Map<String, String> groupToPackage = new HashMap<>(); // key -> target package
+    Map<String, String> groupToInterface = new HashMap<>(); // key -> interface simple name
+    Map<String, List<DtoSpec>> groupToDtos = new HashMap<>();
+
     for (Element element : roundEnv.getElementsAnnotatedWith(PatchableField.class)) {
+      // Only handle fields (ignore nested classes or other kinds)
+      if (element.getKind() != ElementKind.FIELD) {
+        continue;
+      }
       PatchableField ann = element.getAnnotation(PatchableField.class);
       TypeMirror type = element.asType();
       String typeName = type.toString();
@@ -42,20 +72,44 @@ public class PatchDtoGenerator extends AbstractProcessor {
       String basePackage = pkg.isUnnamed() ? "" : pkg.getQualifiedName().toString();
       String targetPackage = basePackage.isEmpty() ? "generated" : basePackage + ".generated";
 
-      String simpleBase = simpleName(typeName);
+      String fieldName = element.getSimpleName().toString();
+      String fieldNameCap = capitalize(fieldName);
 
       for (JsonPatchOp op : ann.operations()) {
-        String opCamel = op.name().substring(0, 1) + op.name().substring(1).toLowerCase(); // ADD -> Add, REPLACE -> Replace
-        String simpleGeneratedClass = simpleBase + opCamel + "Patch"; // e.g., IntegerAddPatch
+        String opCamel = capitalize(op.name().toLowerCase()); // ADD -> Add, REPLACE -> Replace
+        String simpleGeneratedClass = fieldNameCap + opCamel + "Dto"; // e.g., BarAddDto
         String fqcn = targetPackage + "." + simpleGeneratedClass;
-        String interfaceSimpleName = (op == ADD) ? "AddPatch" : "ReplacePatch";
-        String interfaceFqcn = targetPackage + "." + interfaceSimpleName;
+        String interfaceSimpleName = opCamel + "Patch"; // e.g., AddPatch, ReplacePatch
+        String groupKey = targetPackage + "|" + op.name();
 
+        groupPermits.computeIfAbsent(groupKey, k -> new HashSet<>()).add(simpleGeneratedClass);
+        groupToPackage.put(groupKey, targetPackage);
+        groupToInterface.put(groupKey, interfaceSimpleName);
+        groupToDtos.computeIfAbsent(groupKey, k -> new ArrayList<>())
+            .add(new DtoSpec(targetPackage, simpleGeneratedClass, fqcn, typeName, "new" + fieldNameCap + "Value", interfaceSimpleName, element));
+      }
+    }
+
+    // Generate sealed interfaces first (one per group) with permits listing all DTOs
+    for (Map.Entry<String, Set<String>> e : groupPermits.entrySet()) {
+      String groupKey = e.getKey();
+      String targetPackage = groupToPackage.get(groupKey);
+      String interfaceSimpleName = groupToInterface.get(groupKey);
+      String interfaceFqcn = targetPackage + "." + interfaceSimpleName;
+      try {
+        generateSealedInterface(targetPackage, interfaceSimpleName, interfaceFqcn, e.getValue());
+      } catch (Exception ex) {
+        ex.printStackTrace();
+      }
+    }
+
+    // Now generate DTOs implementing the sealed interface
+    for (Map.Entry<String, List<DtoSpec>> e : groupToDtos.entrySet()) {
+      for (DtoSpec spec : e.getValue()) {
         try {
-          ensureMarkerInterface(targetPackage, interfaceSimpleName, interfaceFqcn);
-          generatePatchRecord(targetPackage, simpleGeneratedClass, interfaceSimpleName, element, fqcn);
-        } catch (Exception e) {
-          e.printStackTrace();
+          generateDtoRecord(spec.targetPackage, spec.simpleClassName, spec.fieldType, spec.paramName, spec.element, spec.fqcn, spec.interfaceSimpleName);
+        } catch (Exception ex) {
+          ex.printStackTrace();
         }
       }
     }
@@ -63,28 +117,32 @@ public class PatchDtoGenerator extends AbstractProcessor {
     return true;
   }
 
-  private static String simpleName(String qualified) {
-    int idx = qualified.lastIndexOf('.');
-    String name = idx >= 0 ? qualified.substring(idx + 1) : qualified;
-    int gen = name.indexOf('<');
-    return gen >= 0 ? name.substring(0, gen) : name;
+  private static String capitalize(String s) {
+    if (s == null || s.isEmpty()) return s;
+    return Character.toUpperCase(s.charAt(0)) + s.substring(1);
   }
 
-  private void ensureMarkerInterface(String targetPackage, String interfaceSimpleName, String interfaceFqcn) throws Exception {
+  private void generateSealedInterface(String targetPackage, String interfaceSimpleName, String interfaceFqcn, Set<String> permits) throws Exception {
     if (!generatedTypes.add(interfaceFqcn)) {
-      return; // already created
+      return; // already created in previous round
     }
     JavaFileObject file = processingEnv.getFiler().createSourceFile(interfaceFqcn);
     try (Writer writer = file.openWriter()) {
       if (!targetPackage.isEmpty()) {
         writer.write("package " + targetPackage + ";\n");
       }
-      // Plain marker interface (not sealed) to avoid round-ordering issues
-      writer.write("public interface " + interfaceSimpleName + " {}");
+      writer.write("public sealed interface " + interfaceSimpleName + " permits ");
+      boolean first = true;
+      for (String name : permits) {
+        if (!first) writer.write(", ");
+        writer.write(name);
+        first = false;
+      }
+      writer.write(" {}\n");
     }
   }
 
-  private void generatePatchRecord(String targetPackage, String simpleClassName, String interfaceSimpleName, Element element, String fqcn) throws Exception {
+  private void generateDtoRecord(String targetPackage, String simpleClassName, String fieldType, String paramName, Element element, String fqcn, String interfaceSimpleName) throws Exception {
     if (!generatedTypes.add(fqcn)) {
       return; // already generated this type in a previous round
     }
@@ -93,11 +151,7 @@ public class PatchDtoGenerator extends AbstractProcessor {
       if (!targetPackage.isEmpty()) {
         writer.write("package " + targetPackage + ";\n");
       }
-      writer.write("public record " + simpleClassName + "(");
-      // Keep it minimal to avoid unresolved annotation dependencies
-      writer.write("String bar, Integer baz");
-      writer.write(") implements " + interfaceSimpleName + " {}");
+      writer.write("public record " + simpleClassName + "(" + fieldType + " " + paramName + ") implements " + interfaceSimpleName + " {}");
     }
   }
-
 }
